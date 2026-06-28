@@ -1,6 +1,7 @@
 """This module contains the Crawler class, which is responsible for crawling the Bitcoin network."""
 
 import asyncio
+import json
 import logging as log
 import random
 import time
@@ -353,6 +354,81 @@ class Crawler:
             data += "\n".encode("ascii")
             f.write(data)
 
+    # Bitcoin P2P service bits (see Bitcoin Core src/protocol.h ServiceFlags).
+    SERVICE_FLAGS = {
+        1 << 0: "NODE_NETWORK",
+        1 << 1: "NODE_GETUTXO",
+        1 << 2: "NODE_BLOOM",
+        1 << 3: "NODE_WITNESS",
+        1 << 6: "NODE_COMPACT_FILTERS",
+        1 << 10: "NODE_NETWORK_LIMITED",
+        1 << 11: "NODE_P2P_V2",
+    }
+
+    @staticmethod
+    def _decode_service_flags(services) -> list[str]:
+        """Decode a services bitfield into a list of known flag names."""
+        if not isinstance(services, int):
+            return []
+        return [name for bit, name in Crawler.SERVICE_FLAGS.items() if services & bit]
+
+    def _write_raw_addr_data(self, node: Node, addrs: list[Address]):
+        """Append the peer's exact GETADDR response as one JSON line.
+
+        Records every ADDR/ADDRV2 packet the peer sent, in arrival order, as a
+        separate vector and WITHOUT deduplication, so duplicates and packet
+        boundaries are preserved. Index into `messages` to inspect each packet
+        individually. The `addrs` argument (the deduplicated set used by the
+        crawler for recursion) is intentionally ignored here.
+
+        Called for every node we sent getaddr to, including ones that returned
+        nothing: an empty reply is recorded as `num_messages == 0` so it is
+        distinguishable from a node that was never queried.
+
+        Responder fields captured from the version handshake:
+          - responder_services: raw service bitfield (int)
+          - responder_service_flags: decoded flag names (e.g. NODE_P2P_V2,
+            NODE_COMPACT_FILTERS, NODE_NETWORK_LIMITED) via _decode_service_flags
+          - responder_relay: peer's tx-relay flag (False => blocksonly-style)
+
+        NOTE: stores raw peer IPs. Keep the output local; do not redistribute.
+        """
+        messages = getattr(node, "raw_addr_messages", [])
+        record = {
+            "responder": str(node.address),
+            "responder_network": node.address.type,
+            "responder_version": node.stats.get("version"),
+            "responder_user_agent": node.stats.get("user_agent"),
+            "responder_latest_block": node.stats.get("latest_block"),
+            "responder_services": node.stats.get("services"),
+            "responder_service_flags": self._decode_service_flags(
+                node.stats.get("services")
+            ),
+            "responder_relay": node.stats.get("relay"),
+            "responder_handshake_timestamp": node.stats.get("handshake_timestamp"),
+            "num_messages": len(messages),
+            "messages": [
+                {
+                    "index": i,
+                    "recv_offset_s": m["t"],
+                    "size": len(m["addrs"]),
+                    "addrs": [
+                        {
+                            "host": a.host,
+                            "port": a.port,
+                            "net": a.type,
+                            "timestamp": a.timestamp,
+                        }
+                        for a in m["addrs"]
+                    ],
+                }
+                for i, m in enumerate(messages)
+            ],
+        }
+        path = f"{self.settings.result_settings.addr_data}.raw.jsonl"
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(record) + "\n")
+
     @timing
     async def _get_and_process_peers(self, node):
         """
@@ -368,11 +444,16 @@ class Crawler:
         """
 
         addrs = await node.get_peer_addrs()
-        if not addrs:
-            return
 
+        # Record what the peer returned BEFORE the empty-reply short-circuit, so
+        # that "asked, returned nothing" (num_messages == 0) is preserved instead
+        # of being indistinguishable from "never asked".
         if self.settings.record_addr_data:
             self._write_addr_data(node, addrs)
+            self._write_raw_addr_data(node, addrs)
+
+        if not addrs:
+            return
 
         peers = {
             Node(

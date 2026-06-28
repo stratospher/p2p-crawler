@@ -23,6 +23,8 @@ class Node:
     address: Address
     seed_distance: int = 0
     stats: dict[str, str | int | bool] = field(default_factory=dict)
+    # one entry per ADDR/ADDRV2 packet received, in order, NOT deduplicated
+    raw_addr_messages: list = field(default_factory=list, repr=False)
 
     # class variable, used for static settings set via command-line
     settings: ClassVar[NodeSettings]
@@ -167,6 +169,7 @@ class Node:
             log.debug("Error sending getaddr message to %s: %s", self, repr(e))
 
         addresses = set()
+        raw_messages = []  # each element = one ADDR packet's address list (raw)
         start = int(time.time())
         time_remaining = self._timeouts.getaddr
         while time_remaining > 0:
@@ -189,9 +192,13 @@ class Node:
                     repr(e),
                 )
                 break
-            addresses.update(set(msg.addresses))
-            time_remaining -= int(time.time() - start)
+            raw_messages.append(
+                {"t": int(time.time() - start), "addrs": list(msg.addresses)}
+            )
+            addresses.update(set(msg.addresses))  # set used ONLY for crawler recursion
+            time_remaining = self._timeouts.getaddr - int(time.time() - start)
 
+        self.raw_addr_messages = raw_messages
         self._create_address_statistics(addresses)
         return addresses
 
