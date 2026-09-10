@@ -164,13 +164,13 @@ class CrawlerNodeSets:
         Add nodes advertised (`adv_nodes`) by `node` to the set of nodes.
 
         Determines previously unseen nodes (`new_nodes`) by removing known
-        nodes from advertised nodes (`adv_nodes`). Applies a threshold to all
-        previously unseen nodes to filter out stale (thus likely unreachable)
-        nodes. Inserts unseen fresh nodes into set of pending nodes for next
-        DNS seed distance (`next`).
+        nodes from advertised nodes (`adv_nodes`) and inserts all of them into
+        the set of pending nodes for the next DNS seed distance (`next`). Every
+        advertised address is queried regardless of its timestamp: getaddr
+        returns addresses up to ~30 days old and a share of that older band is
+        still reachable, so no staleness filter is applied.
         """
 
-        threshold = int(time.time()) - (2 * 24 * 60 * 60)
         known_nodes = (
             self.reachable
             | self.unreachable
@@ -179,15 +179,13 @@ class CrawlerNodeSets:
             | self.processing
         )
         new_nodes = adv_nodes - known_nodes
-        fresh_new_nodes = {n for n in new_nodes if n.address.timestamp > threshold}
-        self.next.update(fresh_new_nodes)
+        self.next.update(new_nodes)
         log.info(
-            "Added %d node(s) advertised by %s (total=%d, known=%d, new_stale=%d)",
-            len(fresh_new_nodes),
+            "Added %d node(s) advertised by %s (total=%d, known=%d)",
+            len(new_nodes),
             node,
             len(adv_nodes),
             len(adv_nodes) - len(new_nodes),
-            len(new_nodes) - len(fresh_new_nodes),
         )
 
 
@@ -451,6 +449,13 @@ class Crawler:
         if self.settings.record_addr_data:
             self._write_addr_data(node, addrs)
             self._write_raw_addr_data(node, addrs)
+
+        # Release the raw messages: they have been written out (or were never
+        # wanted) and nothing reads them again, but `node` is about to enter the
+        # reachable set and stay there for the rest of the run. Keeping them
+        # retains ~800 Address objects per reachable node, several GiB by the
+        # end of a full crawl.
+        node.raw_addr_messages = []
 
         if not addrs:
             return
